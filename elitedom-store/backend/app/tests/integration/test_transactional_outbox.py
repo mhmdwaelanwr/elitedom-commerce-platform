@@ -1,5 +1,7 @@
 """Focused coverage for durable, one-way integration event dispatch."""
 
+from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -8,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import OutboxEvent
 from app.shared import outbox_tasks
 from app.shared.events import CustomerRegistered
-from app.shared.outbox import OUTBOX_PENDING, publish_domain_event
+from app.shared.outbox import OUTBOX_PENDING, OUTBOX_PROCESSING, publish_domain_event
 from app.shared.outbox_tasks import ClaimedOutboxEvent
 
 
@@ -180,3 +182,57 @@ def test_dispatcher_does_not_report_broker_failure_as_success(
     assert result["dead_letter"] == 0
     marked_dispatched.assert_not_called()
     marked_failure.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("method", "argument", "expected"),
+    [
+        ("_mark_dispatched", "test.task", False),
+        ("_mark_skipped", "no route", False),
+        ("_mark_dead_letter", "invalid payload", False),
+        ("_mark_dispatch_failure", RuntimeError("broker unavailable"), "ignored"),
+    ],
+)
+def test_stale_outbox_claim_cannot_overwrite_new_owner(
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    argument: str | Exception,
+    expected: bool | str,
+) -> None:
+    event = ClaimedOutboxEvent(
+        id=42,
+        event_type="OrderCreated",
+        source_context="order",
+        payload={"order_id": 123},
+        attempts=1,
+    )
+    record = SimpleNamespace(status=OUTBOX_PROCESSING, attempts=2, locked_until="new lease")
+    db = Mock()
+    db.get.return_value = record
+    monkeypatch.setattr(outbox_tasks, "_sync_database_session", lambda: nullcontext(db))
+
+    assert getattr(outbox_tasks, method)(event, argument) == expected
+    db.get.assert_called_once_with(OutboxEvent, event.id, with_for_update=True)
+    assert record.status == OUTBOX_PROCESSING
+    assert record.locked_until == "new lease"
+    db.flush.assert_not_called()
+
+
+def test_dispatcher_does_not_count_a_stale_claim_as_dispatched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    event = ClaimedOutboxEvent(
+        id=43,
+        event_type="OrderCreated",
+        source_context="order",
+        payload={"order_id": 123},
+        attempts=1,
+    )
+    monkeypatch.setattr(outbox_tasks, "_claim_due_events", lambda _limit: [event])
+    monkeypatch.setattr(outbox_tasks.celery_app, "send_task", Mock())
+    monkeypatch.setattr(outbox_tasks, "_mark_dispatched", Mock(return_value=False))
+
+    result = outbox_tasks.dispatch_pending_outbox.run(limit=1)
+
+    assert result["claimed"] == 1
+    assert result["dispatched"] == 0
