@@ -503,3 +503,87 @@ async def test_signed_refund_callback_completes_requested_refund(
         )
         == 1
     )
+
+
+@pytest.mark.asyncio
+async def test_late_capture_without_stock_requests_refund_once(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    product = await _create_product(db_session)
+    await _add_guest_item(client, product.id, "paymob-late-capture")
+    settings = _patch_paymob_checkout(monkeypatch)
+    checkout = await client.post(
+        "/api/v1/orders/checkout?session_id=paymob-late-capture",
+        json=_guest_checkout_payload(),
+    )
+    assert checkout.status_code == 201
+    body = checkout.json()
+    order = body["order"]
+
+    failure = _transaction(
+        order=order,
+        transaction_id=7401,
+        intention_id="pi_paymob_test",
+        provider_order_id="9988",
+        success=False,
+        error_occured=True,
+    )
+    assert (await _deliver_callback(client, settings, failure)).json() == {
+        "status": "processed"
+    }
+    await db_session.refresh(product)
+    assert product.stock_qty == 4
+    # Simulate the released inventory being bought before the late capture.
+    product.stock_qty = 0
+    await db_session.flush()
+
+    capture = _transaction(
+        order=order,
+        transaction_id=7401,
+        intention_id="pi_paymob_test",
+        provider_order_id="9988",
+    )
+    response = await _deliver_callback(client, settings, capture)
+    assert response.status_code == 200
+    assert response.json() == {"status": "refund_requested"}
+    assert (await _deliver_callback(client, settings, capture)).json() == {
+        "status": "duplicate"
+    }
+
+    persisted = await db_session.get(SaleOrder, order["id"])
+    attempt = await db_session.get(PaymentAttempt, body["payment_attempt_id"])
+    assert persisted is not None
+    assert attempt is not None
+    await db_session.refresh(persisted)
+    await db_session.refresh(attempt)
+    await db_session.refresh(product)
+    assert persisted.payment_status == "refund_requested"
+    assert persisted.state == "cancel"
+    assert persisted.stock_reservation_released is True
+    assert attempt.status == "succeeded"
+    assert product.stock_qty == 0
+    refund = await db_session.scalar(
+        select(PaymentRefund).where(PaymentRefund.order_id == persisted.id)
+    )
+    assert refund is not None
+    assert refund.status == "requested"
+    assert refund.reason == "payment_captured_after_stock_sold"
+    assert refund.amount_minor == attempt.amount_minor
+    assert (
+        await db_session.scalar(
+            select(func.count(PaymentRefund.id)).where(
+                PaymentRefund.order_id == persisted.id
+            )
+        )
+        == 1
+    )
+    assert (
+        await db_session.scalar(
+            select(func.count(OutboxEvent.id)).where(
+                OutboxEvent.event_type == "PaymentSucceeded"
+            )
+        )
+        == 0
+    )
