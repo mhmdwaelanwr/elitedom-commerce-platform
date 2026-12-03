@@ -12,6 +12,7 @@ from app.modules.payments.models import PaymentAttempt, PaymentRefund
 from app.modules.payments.refunds import ensure_full_refund_request
 from app.modules.suppliers.dropship import DropshipFulfillmentService
 from app.shared.events import PaymentFailed, PaymentRefunded, PaymentSucceeded
+from app.shared.exceptions import InsufficientStockError
 from app.shared.outbox import publish_domain_event
 from app.shared.schemas import OrderState, PaymentStatus
 
@@ -25,7 +26,10 @@ async def mark_payment_succeeded(
 ) -> str:
     """Confirm a verified payment once and safely recover late successes."""
     attempt.provider_transaction_id = provider_transaction_id
-    if order.payment_status == PaymentStatus.REFUNDED.value:
+    if order.payment_status in {
+        PaymentStatus.REFUNDED.value,
+        PaymentStatus.REFUND_REQUESTED.value,
+    }:
         return "ignored"
     if order.payment_status == PaymentStatus.PAID.value:
         attempt.status = "succeeded"
@@ -53,7 +57,27 @@ async def mark_payment_succeeded(
         return "refund_requested"
 
     if order.stock_reservation_released:
-        await InventoryReservationService(db).rereserve_order(order.id)
+        # A verified capture is a financial fact even if inventory has since
+        # been sold. Roll back any partial re-reservations before requesting
+        # a durable refund; never reopen fulfillment without all units.
+        try:
+            async with db.begin_nested():
+                await InventoryReservationService(db).rereserve_order(order.id)
+        except InsufficientStockError:
+            order.payment_status = PaymentStatus.PAID.value
+            order.state = OrderState.CANCEL.value
+            attempt.status = "succeeded"
+            attempt.failure_code = None
+            attempt.completed_at = datetime.now(UTC)
+            await db.flush()
+            await ensure_full_refund_request(
+                db=db,
+                order=order,
+                attempt=attempt,
+                reason="payment_captured_after_stock_sold",
+                source_context=f"{attempt.provider}_webhook",
+            )
+            return "refund_requested"
         order.stock_reservation_released = False
 
     order.payment_status = PaymentStatus.PAID.value
@@ -96,7 +120,11 @@ async def mark_payment_failed(
 ) -> str:
     """Cancel one unpaid order and release only locally reserved inventory."""
     attempt.provider_transaction_id = provider_transaction_id
-    if order.payment_status in {PaymentStatus.PAID.value, PaymentStatus.REFUNDED.value}:
+    if order.payment_status in {
+        PaymentStatus.PAID.value,
+        PaymentStatus.REFUNDED.value,
+        PaymentStatus.REFUND_REQUESTED.value,
+    }:
         return "ignored"
     if order.payment_status == PaymentStatus.FAILED.value or order.stock_reservation_released:
         attempt.status = "failed"
