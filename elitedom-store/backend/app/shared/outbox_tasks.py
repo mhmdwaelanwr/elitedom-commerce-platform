@@ -199,45 +199,60 @@ def _claim_due_events(limit: int) -> list[ClaimedOutboxEvent]:
         return claimed
 
 
-def _mark_dispatched(event: ClaimedOutboxEvent, task_name: str) -> None:
-    """Record a broker hand-off, not an external provider success."""
+def _mark_dispatched(event: ClaimedOutboxEvent, task_name: str) -> bool:
+    """Record a broker hand-off only if this worker still owns the claim."""
 
     with _sync_database_session() as db:
-        record = db.get(OutboxEvent, event.id)
-        if record is None or record.status != OUTBOX_PROCESSING:
-            return
+        record = db.get(OutboxEvent, event.id, with_for_update=True)
+        if (
+            record is None
+            or record.status != OUTBOX_PROCESSING
+            or record.attempts != event.attempts
+        ):
+            return False
         record.status = OUTBOX_DISPATCHED
         record.dispatched_task = task_name
         record.dispatched_at = _now()
         record.locked_until = None
         record.last_error = None
         db.flush()
+        return True
 
 
-def _mark_skipped(event: ClaimedOutboxEvent, reason: str) -> None:
+def _mark_skipped(event: ClaimedOutboxEvent, reason: str) -> bool:
     """Persist a transparent terminal state for an intentionally unsupported route."""
 
     with _sync_database_session() as db:
-        record = db.get(OutboxEvent, event.id)
-        if record is None or record.status != OUTBOX_PROCESSING:
-            return
+        record = db.get(OutboxEvent, event.id, with_for_update=True)
+        if (
+            record is None
+            or record.status != OUTBOX_PROCESSING
+            or record.attempts != event.attempts
+        ):
+            return False
         record.status = OUTBOX_SKIPPED
         record.locked_until = None
         record.last_error = reason[:2000]
         db.flush()
+        return True
 
 
-def _mark_dead_letter(event: ClaimedOutboxEvent, reason: str) -> None:
+def _mark_dead_letter(event: ClaimedOutboxEvent, reason: str) -> bool:
     """Stop retrying a malformed event that no handler can safely process."""
 
     with _sync_database_session() as db:
-        record = db.get(OutboxEvent, event.id)
-        if record is None or record.status != OUTBOX_PROCESSING:
-            return
+        record = db.get(OutboxEvent, event.id, with_for_update=True)
+        if (
+            record is None
+            or record.status != OUTBOX_PROCESSING
+            or record.attempts != event.attempts
+        ):
+            return False
         record.status = OUTBOX_DEAD_LETTER
         record.locked_until = None
         record.last_error = reason[:2000]
         db.flush()
+        return True
 
 
 def _retry_delay_seconds(attempts: int) -> int:
@@ -248,8 +263,12 @@ def _mark_dispatch_failure(event: ClaimedOutboxEvent, error: Exception) -> str:
     """Return a durable retry/dead-letter result after a broker failure."""
 
     with _sync_database_session() as db:
-        record = db.get(OutboxEvent, event.id)
-        if record is None or record.status != OUTBOX_PROCESSING:
+        record = db.get(OutboxEvent, event.id, with_for_update=True)
+        if (
+            record is None
+            or record.status != OUTBOX_PROCESSING
+            or record.attempts != event.attempts
+        ):
             return "ignored"
         record.locked_until = None
         record.last_error = str(error)[:2000]
@@ -287,18 +306,18 @@ def dispatch_pending_outbox(limit: int = DEFAULT_BATCH_SIZE) -> dict[str, int]:
     for event in claimed:
         route = resolve_outbox_route(event)
         if route is None:
-            _mark_skipped(
+            if _mark_skipped(
                 event,
                 "No active integration route is registered for this event source/type.",
-            )
-            result["skipped"] += 1
+            ):
+                result["skipped"] += 1
             continue
 
         try:
             args = route.args_from_payload(event.payload)
         except ValueError as error:
-            _mark_dead_letter(event, f"Invalid outbox payload: {error}")
-            result["dead_letter"] += 1
+            if _mark_dead_letter(event, f"Invalid outbox payload: {error}"):
+                result["dead_letter"] += 1
             continue
 
         try:
@@ -317,8 +336,8 @@ def dispatch_pending_outbox(limit: int = DEFAULT_BATCH_SIZE) -> dict[str, int]:
             )
             continue
 
-        _mark_dispatched(event, route.task_name)
-        result["dispatched"] += 1
+        if _mark_dispatched(event, route.task_name):
+            result["dispatched"] += 1
 
     return result
 
